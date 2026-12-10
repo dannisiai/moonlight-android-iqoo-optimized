@@ -31,13 +31,14 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
+      # ubuntu-latest already provides the Android SDK and sdkmanager;
+      # installing through the preinstalled sdkmanager avoids the license
+      # prompt failure seen with android-actions/setup-android@v3.
       - name: Accept licenses and install SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install \
+          SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
             "platforms;android-37" \
             "ndk;29.0.14206865" \
             "platform-tools"
