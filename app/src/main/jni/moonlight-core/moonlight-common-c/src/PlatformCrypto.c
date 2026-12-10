@@ -1,0 +1,1203 @@
+#include "Limelight-internal.h"
+
+#ifdef USE_PSA_CRYPTO
+#include <psa/crypto.h>
+#include <stdlib.h>
+#else
+#include <limits.h>
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/objects.h>
+#include <openssl/opensslv.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/x509.h>
+#endif
+
+static int addPkcs7PaddingInPlace(unsigned char* plaintext, int plaintextLen) {
+    int paddedLength = ROUND_TO_PKCS7_PADDED_LEN(plaintextLen);
+    unsigned char paddingByte = (unsigned char)(16 - (plaintextLen % 16));
+
+    memset(&plaintext[plaintextLen], paddingByte, paddedLength - plaintextLen);
+
+    return paddedLength;
+}
+
+// When CIPHER_FLAG_PAD_TO_BLOCK_SIZE is used, inputData buffer must be allocated such that
+// the buffer length is at least ROUND_TO_PKCS7_PADDED_LEN(inputDataLength) and inputData
+// buffer may be modified! If CIPHER_FLAG_PAD_TO_BLOCK_SIZE is used, it must be passed to
+// all invocations of PltEncryptMessage() on the same crypto context (mixing padded and
+// non-padded encryption is not allowed).
+//
+// CIPHER_FLAG_PAD_TO_BLOCK_SIZE and CIPHER_FLAG_FINISH may not be used on the same context.
+//
+// When CIPHER_FLAG_FINISH is used with CBC encryption, the output buffer size must be at
+// least ROUND_TO_PKCS7_PADDED_LEN(inputDataLength).
+//
+// For GCM, the IV can change from message to message without CIPHER_FLAG_RESET_IV.
+// CIPHER_FLAG_RESET_IV is only required for GCM when the IV length changes.
+//
+// Changing the key between encrypt/decrypt calls on a single context is not supported.
+// Using the same crypto context for both encryption and decryption is not supported.
+bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
+                       unsigned char* key, int keyLength,
+                       unsigned char* iv, int ivLength,
+                       unsigned char* tag, int tagLength,
+                       unsigned char* inputData, int inputDataLength,
+                       unsigned char* outputData, int* outputDataLength) {
+#ifdef USE_PSA_CRYPTO
+    if (algorithm == ALGORITHM_AES_GCM) {
+        LC_ASSERT(tag != NULL);
+        LC_ASSERT(tagLength > 0);
+
+        if (!ctx->initialized) {
+            if (psa_crypto_init() != PSA_SUCCESS) {
+                return false;
+            }
+
+            psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+            psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+            psa_set_key_bits(&attributes, keyLength * 8);
+            psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+            psa_set_key_algorithm(&attributes, PSA_ALG_GCM);
+
+            if (psa_import_key(&attributes, key, keyLength, &ctx->key) != PSA_SUCCESS) {
+                psa_reset_key_attributes(&attributes);
+                return false;
+            }
+
+            psa_reset_key_attributes(&attributes);
+            ctx->initialized = true;
+        }
+
+        psa_aead_operation_t aeadOp = PSA_AEAD_OPERATION_INIT;
+        if (psa_aead_encrypt_setup(&aeadOp, ctx->key, PSA_ALG_GCM) != PSA_SUCCESS) {
+            return false;
+        }
+
+        if (psa_aead_set_lengths(&aeadOp, 0, inputDataLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        if (psa_aead_set_nonce(&aeadOp, iv, ivLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        size_t outLen = 0;
+        if (psa_aead_update(&aeadOp, inputData, inputDataLength, outputData, inputDataLength, &outLen) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        size_t finishLen = 0;
+        size_t tagOutLen = 0;
+        if (psa_aead_finish(&aeadOp, outputData + outLen, inputDataLength - outLen, &finishLen, tag, tagLength, &tagOutLen) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        LC_ASSERT(tagOutLen == (size_t)tagLength);
+        *outputDataLength = (int)(outLen + finishLen);
+        return true;
+    }
+    else if (algorithm == ALGORITHM_AES_CBC) {
+        psa_algorithm_t alg = (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) ? PSA_ALG_CBC_NO_PADDING : PSA_ALG_CBC_PKCS7;
+
+        LC_ASSERT(tag == NULL);
+        LC_ASSERT(tagLength == 0);
+
+        if (!ctx->initialized) {
+            if (psa_crypto_init() != PSA_SUCCESS) {
+                return false;
+            }
+
+            psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+            psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+            psa_set_key_bits(&attributes, keyLength * 8);
+            psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+            psa_set_key_algorithm(&attributes, alg);
+
+            if (psa_import_key(&attributes, key, keyLength, &ctx->key) != PSA_SUCCESS) {
+                psa_reset_key_attributes(&attributes);
+                return false;
+            }
+
+            psa_reset_key_attributes(&attributes);
+            ctx->initialized = true;
+        }
+
+        if (!ctx->cipherOpActive || (flags & CIPHER_FLAG_RESET_IV)) {
+            if (ctx->cipherOpActive) {
+                psa_cipher_abort(&ctx->cipherOp);
+                ctx->cipherOpActive = false;
+            }
+
+            if (psa_cipher_encrypt_setup(&ctx->cipherOp, ctx->key, alg) != PSA_SUCCESS) {
+                return false;
+            }
+
+            if (psa_cipher_set_iv(&ctx->cipherOp, iv, ivLength) != PSA_SUCCESS) {
+                psa_cipher_abort(&ctx->cipherOp);
+                return false;
+            }
+
+            ctx->cipherOpActive = true;
+        }
+
+        if (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) {
+            inputDataLength = addPkcs7PaddingInPlace(inputData, inputDataLength);
+        }
+
+        // NB: We do not use ROUND_TO_PKCS7_PADDED_LEN() here because outputData size is
+        // only guaranteed to be padded to PKCS7 length when CIPHER_FLAG_FINISH is used.
+        size_t outLen = 0;
+        if (psa_cipher_update(&ctx->cipherOp, inputData, inputDataLength, outputData, inputDataLength, &outLen) != PSA_SUCCESS) {
+            psa_cipher_abort(&ctx->cipherOp);
+            ctx->cipherOpActive = false;
+            return false;
+        }
+
+        if (flags & CIPHER_FLAG_FINISH) {
+            size_t finishLength = 0;
+
+            if (psa_cipher_finish(&ctx->cipherOp, outputData + outLen, ROUND_TO_PKCS7_PADDED_LEN(inputDataLength) - outLen, &finishLength) != PSA_SUCCESS) {
+                ctx->cipherOpActive = false;
+                return false;
+            }
+
+            ctx->cipherOpActive = false;
+            outLen += finishLength;
+        }
+
+        *outputDataLength = (int)outLen;
+        return true;
+    }
+    else {
+        LC_ASSERT(false);
+        return false;
+    }
+#else
+    LC_ASSERT(keyLength == 16);
+
+    if (algorithm == ALGORITHM_AES_GCM) {
+        LC_ASSERT(tag != NULL);
+        LC_ASSERT(tagLength > 0);
+
+        if (!ctx->initialized || (flags & CIPHER_FLAG_RESET_IV)) {
+            // Perform a full initialization. This codepath also allows
+            // us to change the IV length if required.
+            if (EVP_EncryptInit_ex(ctx->ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+                return false;
+            }
+
+            if (EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_IVLEN, ivLength, NULL) != 1) {
+                return false;
+            }
+
+            if (EVP_EncryptInit_ex(ctx->ctx, NULL, NULL, key, iv) != 1) {
+                return false;
+            }
+
+            ctx->initialized = true;
+        }
+        else {
+            // Calling with cipher == NULL results in a parameter change
+            // without requiring a reallocation of the internal cipher ctx.
+            if (EVP_EncryptInit_ex(ctx->ctx, NULL, NULL, NULL, iv) != 1) {
+                return false;
+            }
+        }
+    }
+    else if (algorithm == ALGORITHM_AES_CBC) {
+        LC_ASSERT(tag == NULL);
+        LC_ASSERT(tagLength == 0);
+
+        if (!ctx->initialized) {
+            // Perform a full initialization
+            if (EVP_EncryptInit_ex(ctx->ctx, EVP_aes_128_cbc(), NULL, key, iv) != 1) {
+                return false;
+            }
+
+            ctx->initialized = true;
+        }
+        else if (flags & CIPHER_FLAG_RESET_IV) {
+            // Calling with cipher == NULL results in a parameter change
+            // without requiring a reallocation of the internal cipher ctx.
+            if (EVP_EncryptInit_ex(ctx->ctx, NULL, NULL, NULL, iv) != 1) {
+                return false;
+            }
+        }
+
+        if (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) {
+            inputDataLength = addPkcs7PaddingInPlace(inputData, inputDataLength);
+        }
+    }
+    else {
+        LC_ASSERT(false);
+        return false;
+    }
+
+    if (EVP_EncryptUpdate(ctx->ctx, outputData, outputDataLength, inputData, inputDataLength) != 1) {
+        return false;
+    }
+
+    if (algorithm == ALGORITHM_AES_GCM) {
+        int len;
+
+        // GCM encryption won't ever fill ciphertext here but we have to call it anyway
+        if (EVP_EncryptFinal_ex(ctx->ctx, outputData, &len) != 1) {
+            return false;
+        }
+        LC_ASSERT(len == 0);
+
+        if (EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_GET_TAG, tagLength, tag) != 1) {
+            return false;
+        }
+    }
+    else if (flags & CIPHER_FLAG_FINISH) {
+        int len;
+
+        if (EVP_EncryptFinal_ex(ctx->ctx, &outputData[*outputDataLength], &len) != 1) {
+            return false;
+        }
+
+        *outputDataLength += len;
+    }
+
+    return true;
+#endif
+}
+
+static bool isReplayedMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags, unsigned char replayWindowIndex, unsigned int sequenceNumber) {
+    if (algorithm == ALGORITHM_AES_CBC || (flags & CIPHER_FLAG_NO_REPLAY_CHECK)) {
+        return false;
+    }
+
+    if (replayWindowIndex >= ctx->replayWindowCount) {
+        LC_ASSERT(false);
+        return true;
+    }
+
+    PREPLAY_WINDOW window = &ctx->replayWindows[replayWindowIndex];
+    if (!window->decryptedAuthedMessage) {
+        return false;
+    }
+
+    uint32_t diff = sequenceNumber - window->lastDecryptedAuthedSeqNum;
+    if (diff > 0 && diff < 0x80000000) {
+        // Newer sequence number
+        return false;
+    }
+
+    if (diff == 0) {
+        // Duplicate of highest received sequence number
+        return true;
+    }
+
+    // Packet is older than lastDecryptedAuthedSeqNum
+    uint32_t offset = window->lastDecryptedAuthedSeqNum - sequenceNumber;
+    if (offset >= REPLAY_WINDOW_SIZE) {
+        return true;
+    }
+
+    int wordIndex = (int)(offset / 64);
+    int bitIndex = (int)(offset % 64);
+    return (window->replayWindow[wordIndex] & ((uint64_t)1 << bitIndex)) != 0;
+}
+
+static void shiftReplayWindow(PREPLAY_WINDOW window, uint32_t shift) {
+    if (shift >= REPLAY_WINDOW_SIZE) {
+        memset(window->replayWindow, 0, sizeof(window->replayWindow));
+        window->replayWindow[0] = 1;
+        return;
+    }
+
+    int wordShift = (int)(shift / 64);
+    int bitShift = (int)(shift % 64);
+
+    for (int i = REPLAY_WINDOW_WORDS - 1; i >= 0; i--) {
+        uint64_t val = 0;
+        if (i >= wordShift) {
+            val = window->replayWindow[i - wordShift] << bitShift;
+            if (bitShift > 0 && i > wordShift) {
+                val |= window->replayWindow[i - wordShift - 1] >> (64 - bitShift);
+            }
+        }
+        window->replayWindow[i] = val;
+    }
+
+    window->replayWindow[0] |= 1;
+}
+
+static void recordSuccessfulAuthenticatedDecryption(PPLT_CRYPTO_CONTEXT ctx, int flags, unsigned char replayWindowIndex, unsigned int sequenceNumber) {
+    if (flags & CIPHER_FLAG_NO_REPLAY_CHECK) {
+        return;
+    }
+
+    if (replayWindowIndex >= ctx->replayWindowCount) {
+        LC_ASSERT(false);
+        return;
+    }
+
+    PREPLAY_WINDOW window = &ctx->replayWindows[replayWindowIndex];
+    if (!window->decryptedAuthedMessage) {
+        window->decryptedAuthedMessage = true;
+        window->lastDecryptedAuthedSeqNum = sequenceNumber;
+        memset(window->replayWindow, 0, sizeof(window->replayWindow));
+        window->replayWindow[0] = 1;
+        return;
+    }
+
+    uint32_t diff = sequenceNumber - window->lastDecryptedAuthedSeqNum;
+    if (diff > 0 && diff < 0x80000000) {
+        shiftReplayWindow(window, diff);
+        window->lastDecryptedAuthedSeqNum = sequenceNumber;
+    }
+    else if (diff >= 0x80000000) {
+        uint32_t offset = window->lastDecryptedAuthedSeqNum - sequenceNumber;
+        LC_ASSERT(offset < REPLAY_WINDOW_SIZE);
+        int wordIndex = (int)(offset / 64);
+        int bitIndex = (int)(offset % 64);
+        window->replayWindow[wordIndex] |= ((uint64_t)1 << bitIndex);
+    }
+}
+
+// When CBC is used, outputData buffer must be allocated such that the buffer length is
+// at least ROUND_TO_PKCS7_PADDED_LEN(inputDataLength) to allow room for PKCS7 padding.
+//
+// For GCM, the IV can change from message to message without CIPHER_FLAG_RESET_IV.
+// CIPHER_FLAG_RESET_IV is only required for GCM when the IV length changes.
+//
+// Changing the key between encrypt/decrypt calls on a single context is not supported.
+// Using the same crypto context for both encryption and decryption is not supported.
+bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
+                       unsigned char replayWindowIndex,
+                       unsigned int sequenceNumber,
+                       unsigned char* key, int keyLength,
+                       unsigned char* iv, int ivLength,
+                       unsigned char* tag, int tagLength,
+                       unsigned char* inputData, int inputDataLength,
+                       unsigned char* outputData, int* outputDataLength) {
+    if (isReplayedMessage(ctx, algorithm, flags, replayWindowIndex, sequenceNumber)) {
+        return false;
+    }
+
+#ifdef USE_PSA_CRYPTO
+    if (algorithm == ALGORITHM_AES_GCM) {
+        LC_ASSERT(tag != NULL);
+        LC_ASSERT(tagLength > 0);
+
+        if (!ctx->initialized) {
+            if (psa_crypto_init() != PSA_SUCCESS) {
+                return false;
+            }
+
+            psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+            psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+            psa_set_key_bits(&attributes, keyLength * 8);
+            psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+            psa_set_key_algorithm(&attributes, PSA_ALG_GCM);
+
+            if (psa_import_key(&attributes, key, keyLength, &ctx->key) != PSA_SUCCESS) {
+                psa_reset_key_attributes(&attributes);
+                return false;
+            }
+
+            psa_reset_key_attributes(&attributes);
+            ctx->initialized = true;
+        }
+
+        psa_aead_operation_t aeadOp = PSA_AEAD_OPERATION_INIT;
+        if (psa_aead_decrypt_setup(&aeadOp, ctx->key, PSA_ALG_GCM) != PSA_SUCCESS) {
+            return false;
+        }
+
+        if (psa_aead_set_lengths(&aeadOp, 0, inputDataLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        if (psa_aead_set_nonce(&aeadOp, iv, ivLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        size_t outLen = 0;
+        if (psa_aead_update(&aeadOp, inputData, inputDataLength, outputData, inputDataLength, &outLen) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        size_t verifyLen = 0;
+        if (psa_aead_verify(&aeadOp, outputData + outLen, inputDataLength - outLen, &verifyLen, tag, tagLength) != PSA_SUCCESS) {
+            psa_aead_abort(&aeadOp);
+            return false;
+        }
+
+        recordSuccessfulAuthenticatedDecryption(ctx, flags, replayWindowIndex, sequenceNumber);
+        *outputDataLength = (int)(outLen + verifyLen);
+        return true;
+    }
+    else if (algorithm == ALGORITHM_AES_CBC) {
+        LC_ASSERT(tag == NULL);
+        LC_ASSERT(tagLength == 0);
+
+        if (!ctx->initialized) {
+            if (psa_crypto_init() != PSA_SUCCESS) {
+                return false;
+            }
+
+            psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+            psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+            psa_set_key_bits(&attributes, keyLength * 8);
+            psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+            psa_set_key_algorithm(&attributes, PSA_ALG_CBC_PKCS7);
+
+            if (psa_import_key(&attributes, key, keyLength, &ctx->key) != PSA_SUCCESS) {
+                psa_reset_key_attributes(&attributes);
+                return false;
+            }
+
+            psa_reset_key_attributes(&attributes);
+            ctx->initialized = true;
+        }
+
+        if (!ctx->cipherOpActive || (flags & CIPHER_FLAG_RESET_IV)) {
+            if (ctx->cipherOpActive) {
+                psa_cipher_abort(&ctx->cipherOp);
+                ctx->cipherOpActive = false;
+            }
+
+            if (psa_cipher_decrypt_setup(&ctx->cipherOp, ctx->key, PSA_ALG_CBC_PKCS7) != PSA_SUCCESS) {
+                return false;
+            }
+
+            if (psa_cipher_set_iv(&ctx->cipherOp, iv, ivLength) != PSA_SUCCESS) {
+                psa_cipher_abort(&ctx->cipherOp);
+                return false;
+            }
+
+            ctx->cipherOpActive = true;
+        }
+
+        size_t outBufferSize = ROUND_TO_PKCS7_PADDED_LEN(inputDataLength);
+        size_t outLen = 0;
+        if (psa_cipher_update(&ctx->cipherOp, inputData, inputDataLength, outputData, outBufferSize, &outLen) != PSA_SUCCESS) {
+            psa_cipher_abort(&ctx->cipherOp);
+            ctx->cipherOpActive = false;
+            return false;
+        }
+
+        if (flags & CIPHER_FLAG_FINISH) {
+            size_t finishLength = 0;
+
+            if (psa_cipher_finish(&ctx->cipherOp, outputData + outLen, outBufferSize - outLen, &finishLength) != PSA_SUCCESS) {
+                ctx->cipherOpActive = false;
+                return false;
+            }
+
+            ctx->cipherOpActive = false;
+            outLen += finishLength;
+        }
+
+        *outputDataLength = (int)outLen;
+        return true;
+    }
+    else {
+        LC_ASSERT(false);
+        return false;
+    }
+#else
+    LC_ASSERT(keyLength == 16);
+
+    if (algorithm == ALGORITHM_AES_GCM) {
+        LC_ASSERT(tag != NULL);
+        LC_ASSERT(tagLength > 0);
+
+        if (!ctx->initialized || (flags & CIPHER_FLAG_RESET_IV)) {
+            // Perform a full initialization. This codepath also allows
+            // us to change the IV length if required.
+            if (EVP_DecryptInit_ex(ctx->ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) != 1) {
+                return false;
+            }
+
+            if (EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_IVLEN, ivLength, NULL) != 1) {
+                return false;
+            }
+
+            if (EVP_DecryptInit_ex(ctx->ctx, NULL, NULL, key, iv) != 1) {
+                return false;
+            }
+
+            ctx->initialized = true;
+        }
+        else {
+            // Calling with cipher == NULL results in a parameter change
+            // without requiring a reallocation of the internal cipher ctx.
+            if (EVP_DecryptInit_ex(ctx->ctx, NULL, NULL, NULL, iv) != 1) {
+                return false;
+            }
+        }
+    }
+    else if (algorithm == ALGORITHM_AES_CBC) {
+        LC_ASSERT(tag == NULL);
+        LC_ASSERT(tagLength == 0);
+
+        if (!ctx->initialized) {
+            // Perform a full initialization
+            if (EVP_DecryptInit_ex(ctx->ctx, EVP_aes_128_cbc(), NULL, key, iv) != 1) {
+                return false;
+            }
+
+            ctx->initialized = true;
+        }
+        else if (flags & CIPHER_FLAG_RESET_IV) {
+            // Calling with cipher == NULL results in a parameter change
+            // without requiring a reallocation of the internal cipher ctx.
+            if (EVP_DecryptInit_ex(ctx->ctx, NULL, NULL, NULL, iv) != 1) {
+                return false;
+            }
+        }
+    }
+    else {
+        LC_ASSERT(false);
+        return false;
+    }
+
+    if (EVP_DecryptUpdate(ctx->ctx, outputData, outputDataLength, inputData, inputDataLength) != 1) {
+        return false;
+    }
+
+    if (algorithm == ALGORITHM_AES_GCM) {
+        int len;
+
+        // Set the GCM tag before calling EVP_DecryptFinal_ex()
+        if (EVP_CIPHER_CTX_ctrl(ctx->ctx, EVP_CTRL_GCM_SET_TAG, tagLength, tag) != 1) {
+            return false;
+        }
+
+        // GCM will never have additional plaintext here, but we need to call it to
+        // ensure that the GCM authentication tag is correct for this data.
+        if (EVP_DecryptFinal_ex(ctx->ctx, outputData, &len) != 1) {
+            return false;
+        }
+        LC_ASSERT(len == 0);
+
+        recordSuccessfulAuthenticatedDecryption(ctx, flags, replayWindowIndex, sequenceNumber);
+    }
+    else if (flags & CIPHER_FLAG_FINISH) {
+        int len;
+
+        if (EVP_DecryptFinal_ex(ctx->ctx, &outputData[*outputDataLength], &len) != 1) {
+            return false;
+        }
+
+        *outputDataLength += len;
+    }
+
+    return true;
+#endif
+}
+
+PPLT_CRYPTO_CONTEXT PltCreateCryptoContext(unsigned char replayWindowCount) {
+    PPLT_CRYPTO_CONTEXT ctx = calloc(1, sizeof(*ctx) + (replayWindowCount * sizeof(REPLAY_WINDOW)));
+    if (!ctx) {
+        return NULL;
+    }
+
+    ctx->replayWindowCount = replayWindowCount;
+
+#ifdef USE_PSA_CRYPTO
+    ctx->key = PSA_KEY_ID_NULL;
+    ctx->cipherOp = psa_cipher_operation_init();
+    ctx->cipherOpActive = false;
+#else
+    ctx->ctx = EVP_CIPHER_CTX_new();
+    if (!ctx->ctx) {
+        free(ctx);
+        return NULL;
+    }
+#endif
+
+    return ctx;
+}
+
+void PltDestroyCryptoContext(PPLT_CRYPTO_CONTEXT ctx) {
+    if (!ctx) {
+        return;
+    }
+
+#ifdef USE_PSA_CRYPTO
+    if (ctx->cipherOpActive) {
+        psa_cipher_abort(&ctx->cipherOp);
+    }
+
+    if (ctx->initialized) {
+        psa_destroy_key(ctx->key);
+    }
+#else
+    EVP_CIPHER_CTX_free(ctx->ctx);
+#endif
+    free(ctx);
+}
+
+void PltGenerateRandomData(unsigned char* data, int length) {
+#ifdef USE_PSA_CRYPTO
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        Limelog("Initializing PSA crypto failed!\n");
+        LC_ASSERT(false);
+        return;
+    }
+
+    if (psa_generate_random(data, length) != PSA_SUCCESS) {
+        Limelog("Generating random data failed!\n");
+        LC_ASSERT(false);
+    }
+#else
+    RAND_bytes(data, length);
+#endif
+}
+
+void PltSecureZero(void* ptr, size_t len) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+
+#ifdef USE_PSA_CRYPTO
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+#else
+    OPENSSL_cleanse(ptr, len);
+#endif
+}
+
+#ifdef USE_PSA_CRYPTO
+
+bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                 unsigned char* outputHash, size_t* outputHashLength) {
+    (void)algorithm;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputHash;
+    (void)outputHashLength;
+    return false;
+}
+
+bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    (void)key;
+    (void)keyLength;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputData;
+    (void)outputDataLength;
+    return false;
+}
+
+bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    (void)key;
+    (void)keyLength;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputData;
+    (void)outputDataLength;
+    return false;
+}
+
+PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength) {
+    (void)certPem;
+    (void)certPemLength;
+    return NULL;
+}
+
+void PltFreeCertificate(PPLT_CERT cert) {
+    (void)cert;
+}
+
+bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength) {
+    (void)cert;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength) {
+    (void)keyPem;
+    (void)keyPemLength;
+    return NULL;
+}
+
+void PltFreePrivateKey(PPLT_PRIVATE_KEY key) {
+    (void)key;
+}
+
+bool PltSignData(PPLT_PRIVATE_KEY key,
+                 const unsigned char* data, size_t dataLength,
+                 unsigned char** signature, size_t* signatureLength) {
+    (void)key;
+    (void)data;
+    (void)dataLength;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+bool PltVerifySignature(PPLT_CERT cert,
+                        const unsigned char* data, size_t dataLength,
+                        const unsigned char* signature, size_t signatureLength) {
+    (void)cert;
+    (void)data;
+    (void)dataLength;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+#else /* OpenSSL */
+
+struct _PLT_CERT {
+    X509* x509;
+};
+
+struct _PLT_PRIVATE_KEY {
+    EVP_PKEY* pkey;
+};
+
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+#define EVP_MD_CTX_new() EVP_MD_CTX_create()
+#define EVP_MD_CTX_free(ctx) EVP_MD_CTX_destroy((ctx))
+#define ASN1_STRING_get0_data(x) ASN1_STRING_data((ASN1_STRING*)(x))
+
+static inline void X509_get0_signature(const ASN1_BIT_STRING** psig, const X509_ALGOR** palg, const X509* x) {
+    if (psig != NULL) {
+        *psig = x->signature;
+    }
+    if (palg != NULL) {
+        *palg = x->sig_alg;
+    }
+}
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x10101000L)
+#define EVP_DigestVerify(ctx, sigret, siglen, tbs, tbslen) \
+    (EVP_DigestVerifyUpdate((ctx), (tbs), (tbslen)) > 0 ? \
+     EVP_DigestVerifyFinal((ctx), (unsigned char*)(sigret), (siglen)) : -1)
+#define EVP_DigestSign(ctx, sigret, siglen, tbs, tbslen) \
+    (((sigret) == NULL || EVP_DigestSignUpdate((ctx), (tbs), (tbslen)) > 0) ? \
+     EVP_DigestSignFinal((ctx), (sigret), (siglen)) : 0)
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x30000000L)
+#define EVP_MD_get_size(md) EVP_MD_size((md))
+#define EVP_PKEY_get_bits(pkey) EVP_PKEY_bits((pkey))
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x40100000L)
+#define ASN1_STRING_get_length(x) ASN1_STRING_length((x))
+#endif
+
+static BIO* createBioFromBuffer(const char* data, size_t len) {
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+    return BIO_new_mem_buf((void*)data, (int)len);
+#else
+    return BIO_new_mem_buf(data, (int)len);
+#endif
+}
+
+static const EVP_MD* getDigestForKey(EVP_PKEY* pkey) {
+    const EVP_MD* md = NULL;
+    int ret = 0;
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    char defaultMdName[64] = { 0 };
+    ret = EVP_PKEY_get_default_digest_name(pkey, defaultMdName, sizeof(defaultMdName));
+    if (ret == 2 && strcmp(defaultMdName, "UNDEF") == 0) {
+        return NULL;
+    }
+    if (ret > 0) {
+        md = EVP_get_digestbyname(defaultMdName);
+    }
+#else
+    int mdNid = NID_undef;
+    ret = EVP_PKEY_get_default_digest_nid(pkey, &mdNid);
+    if (ret == 2 && mdNid == NID_undef) {
+        return NULL;
+    }
+    if (ret > 0 && mdNid != NID_undef) {
+        md = EVP_get_digestbynid(mdNid);
+    }
+#endif
+
+    // Honor mandatory default digests
+    if (ret == 2 && md != NULL) {
+        return md;
+    }
+
+    // Match ECDSA digest strength to curve size (OpenSSL defaults all EC curves to SHA-256)
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    if (EVP_PKEY_is_a(pkey, "EC")) {
+#else
+    if (EVP_PKEY_base_id(pkey) == EVP_PKEY_EC) {
+#endif
+        int bits = EVP_PKEY_get_bits(pkey);
+        if (bits > 384) {
+            return EVP_sha512();
+        }
+        else if (bits > 256) {
+            return EVP_sha384();
+        }
+        else {
+            return EVP_sha256();
+        }
+    }
+
+    // Enforce >= 256-bit digest (OpenSSL 1.0.x defaults RSA to SHA-1)
+    if (md != NULL && EVP_MD_get_size(md) >= 32) {
+        return md;
+    }
+
+    return EVP_sha256();
+}
+
+bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                 unsigned char* outputHash, size_t* outputHashLength) {
+    const EVP_MD* md;
+    unsigned int outLen = 0;
+
+    LC_ASSERT(inputData != NULL || inputDataLength == 0);
+    LC_ASSERT(outputHash != NULL);
+    LC_ASSERT(outputHashLength != NULL);
+
+    switch (algorithm) {
+    case HASH_ALGORITHM_SHA1:
+        md = EVP_sha1();
+        break;
+    case HASH_ALGORITHM_SHA256:
+        md = EVP_sha256();
+        break;
+    default:
+        LC_ASSERT(false);
+        return false;
+    }
+
+    if (EVP_Digest(inputData, inputDataLength, outputHash, &outLen, md, NULL) != 1) {
+        return false;
+    }
+
+    *outputHashLength = (size_t)outLen;
+    return true;
+}
+
+static bool aesEcbCrypt(bool encrypt, const unsigned char* key, int keyLength,
+                        const unsigned char* inputData, size_t inputDataLength,
+                        unsigned char* outputData, size_t* outputDataLength) {
+    EVP_CIPHER_CTX* cipher;
+    int outLen = 0;
+    int finalLen = 0;
+    int ok;
+
+    LC_ASSERT(key != NULL);
+    LC_ASSERT(keyLength == 16);
+    LC_ASSERT(inputData != NULL);
+    LC_ASSERT(inputDataLength > 0 && (inputDataLength % 16) == 0);
+    LC_ASSERT(inputDataLength <= (size_t)INT_MAX);
+    LC_ASSERT(outputData != NULL);
+    LC_ASSERT(outputDataLength != NULL);
+    (void)keyLength;
+
+    if (inputDataLength == 0 || (inputDataLength % 16) != 0 || inputDataLength > (size_t)INT_MAX) {
+        return false;
+    }
+
+    cipher = EVP_CIPHER_CTX_new();
+    if (cipher == NULL) {
+        return false;
+    }
+
+    ok = encrypt ? EVP_EncryptInit_ex(cipher, EVP_aes_128_ecb(), NULL, key, NULL)
+                 : EVP_DecryptInit_ex(cipher, EVP_aes_128_ecb(), NULL, key, NULL);
+    if (ok != 1) {
+        EVP_CIPHER_CTX_free(cipher);
+        return false;
+    }
+
+    EVP_CIPHER_CTX_set_padding(cipher, 0);
+
+    ok = encrypt ? EVP_EncryptUpdate(cipher, outputData, &outLen, inputData, (int)inputDataLength)
+                 : EVP_DecryptUpdate(cipher, outputData, &outLen, inputData, (int)inputDataLength);
+    if (ok != 1) {
+        EVP_CIPHER_CTX_free(cipher);
+        return false;
+    }
+
+    ok = encrypt ? EVP_EncryptFinal_ex(cipher, outputData + outLen, &finalLen)
+                 : EVP_DecryptFinal_ex(cipher, outputData + outLen, &finalLen);
+    EVP_CIPHER_CTX_free(cipher);
+    if (ok != 1 || outLen + finalLen != (int)inputDataLength) {
+        return false;
+    }
+
+    *outputDataLength = (size_t)(outLen + finalLen);
+    return true;
+}
+
+bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    return aesEcbCrypt(true, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
+}
+
+bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    return aesEcbCrypt(false, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
+}
+
+PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength) {
+    BIO* bio;
+    X509* x509;
+    PPLT_CERT cert;
+
+    LC_ASSERT(certPem != NULL);
+    LC_ASSERT(certPemLength > 0);
+    LC_ASSERT(certPemLength <= (size_t)INT_MAX);
+
+    if (certPem == NULL || certPemLength == 0 || certPemLength > (size_t)INT_MAX) {
+        return NULL;
+    }
+
+    bio = createBioFromBuffer(certPem, certPemLength);
+    if (bio == NULL) {
+        return NULL;
+    }
+
+    x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO_free_all(bio);
+    if (x509 == NULL) {
+        return NULL;
+    }
+
+    cert = malloc(sizeof(*cert));
+    if (cert == NULL) {
+        X509_free(x509);
+        return NULL;
+    }
+
+    cert->x509 = x509;
+    return cert;
+}
+
+void PltFreeCertificate(PPLT_CERT cert) {
+    if (cert == NULL) {
+        return;
+    }
+
+    X509_free(cert->x509);
+    free(cert);
+}
+
+bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength) {
+    const ASN1_BIT_STRING* asnSignature = NULL;
+    int len;
+    unsigned char* copy;
+
+    LC_ASSERT(cert != NULL);
+    LC_ASSERT(signature != NULL);
+    LC_ASSERT(signatureLength != NULL);
+
+    X509_get0_signature(&asnSignature, NULL, cert->x509);
+    if (asnSignature == NULL) {
+        return false;
+    }
+
+    len = ASN1_STRING_get_length(asnSignature);
+    if (len <= 0) {
+        return false;
+    }
+
+    copy = malloc((size_t)len);
+    if (copy == NULL) {
+        return false;
+    }
+
+    memcpy(copy, ASN1_STRING_get0_data(asnSignature), (size_t)len);
+    *signature = copy;
+    *signatureLength = (size_t)len;
+    return true;
+}
+
+PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength) {
+    BIO* bio;
+    EVP_PKEY* pkey;
+    PPLT_PRIVATE_KEY key;
+
+    LC_ASSERT(keyPem != NULL);
+    LC_ASSERT(keyPemLength > 0);
+    LC_ASSERT(keyPemLength <= (size_t)INT_MAX);
+
+    if (keyPem == NULL || keyPemLength == 0 || keyPemLength > (size_t)INT_MAX) {
+        return NULL;
+    }
+
+    bio = createBioFromBuffer(keyPem, keyPemLength);
+    if (bio == NULL) {
+        return NULL;
+    }
+
+    pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free_all(bio);
+    if (pkey == NULL) {
+        return NULL;
+    }
+
+    key = malloc(sizeof(*key));
+    if (key == NULL) {
+        EVP_PKEY_free(pkey);
+        return NULL;
+    }
+
+    key->pkey = pkey;
+    return key;
+}
+
+void PltFreePrivateKey(PPLT_PRIVATE_KEY key) {
+    if (key == NULL) {
+        return;
+    }
+
+    EVP_PKEY_free(key->pkey);
+    free(key);
+}
+
+bool PltSignData(PPLT_PRIVATE_KEY key,
+                 const unsigned char* data, size_t dataLength,
+                 unsigned char** signature, size_t* signatureLength) {
+    EVP_MD_CTX* ctx;
+    size_t sigLen = 0;
+    unsigned char* sigBuf;
+
+    LC_ASSERT(key != NULL);
+    LC_ASSERT(data != NULL || dataLength == 0);
+    LC_ASSERT(signature != NULL);
+    LC_ASSERT(signatureLength != NULL);
+
+    ctx = EVP_MD_CTX_new();
+    if (ctx == NULL) {
+        return false;
+    }
+
+    if (EVP_DigestSignInit(ctx, NULL, getDigestForKey(key->pkey), NULL, key->pkey) <= 0) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    if (EVP_DigestSign(ctx, NULL, &sigLen, data, dataLength) <= 0 || sigLen == 0) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    sigBuf = malloc(sigLen);
+    if (sigBuf == NULL) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    if (EVP_DigestSign(ctx, sigBuf, &sigLen, data, dataLength) <= 0 || sigLen == 0) {
+        free(sigBuf);
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    EVP_MD_CTX_free(ctx);
+    *signature = sigBuf;
+    *signatureLength = sigLen;
+    return true;
+}
+
+static bool verifySignatureWithDigest(EVP_PKEY* pubKey,
+                                      const EVP_MD* md,
+                                      const unsigned char* data,
+                                      size_t dataLength,
+                                      const unsigned char* signature,
+                                      size_t signatureLength) {
+    EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
+    int result;
+
+    if (mdctx == NULL) {
+        return false;
+    }
+
+    result = EVP_DigestVerifyInit(mdctx, NULL, md, NULL, pubKey);
+    if (result > 0) {
+        result = EVP_DigestVerify(mdctx, signature, signatureLength, data, dataLength);
+    }
+
+    EVP_MD_CTX_free(mdctx);
+    return result > 0;
+}
+
+bool PltVerifySignature(PPLT_CERT cert,
+                        const unsigned char* data, size_t dataLength,
+                        const unsigned char* signature, size_t signatureLength) {
+    EVP_PKEY* pubKey;
+    const EVP_MD* defaultMd;
+    bool verified = false;
+
+    LC_ASSERT(cert != NULL);
+    LC_ASSERT(data != NULL || dataLength == 0);
+    LC_ASSERT(signature != NULL);
+
+    if (signatureLength == 0) {
+        return false;
+    }
+
+    pubKey = X509_get_pubkey(cert->x509);
+    if (pubKey == NULL) {
+        return false;
+    }
+
+    defaultMd = getDigestForKey(pubKey);
+    if (defaultMd == NULL) {
+        verified = verifySignatureWithDigest(pubKey, NULL, data, dataLength, signature, signatureLength);
+    }
+    else {
+        const EVP_MD* candidates[4];
+        size_t candidateCount = 0;
+        const EVP_MD* fallbackMds[3] = { EVP_sha256(), EVP_sha384(), EVP_sha512() };
+
+        candidates[candidateCount++] = defaultMd;
+        for (size_t i = 0; i < 3; i++) {
+            bool alreadyPresent = false;
+            for (size_t j = 0; j < candidateCount; j++) {
+                if (candidates[j] == fallbackMds[i]) {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+            if (!alreadyPresent) {
+                candidates[candidateCount++] = fallbackMds[i];
+            }
+        }
+
+        for (size_t i = 0; i < candidateCount; i++) {
+            if (verifySignatureWithDigest(pubKey, candidates[i], data, dataLength, signature, signatureLength)) {
+                verified = true;
+                break;
+            }
+        }
+    }
+
+    EVP_PKEY_free(pubKey);
+    return verified;
+}
+
+#endif
