@@ -107,6 +107,183 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final float[] lastTouchMovePressure = new float[MAX_TRACKED_TOUCH_MOVES];
     private int cachedTouchRangeDeviceId = Integer.MIN_VALUE;
     private boolean cachedTouchHasOrientation = false;
+
+    // Direct UDP 16-finger native touch mirror to MuMuTouchServer bridge (PC UDP port 19876, DSCP EF)
+    // Optimized: producer-side per-pointer MOVE coalescing + multi-packet UDP batching + 8-bit state seq dedup
+    private static final int DIRECT_TOUCH_UDP_PORT = 19876;
+    private static final int DIRECT_TOUCH_PKT_SIZE = 20;
+    private static final int DIRECT_TOUCH_RING_CAP = 64;
+    private static final int DIRECT_TOUCH_MAX_BATCH = 16; // 320 bytes max (well below MTU)
+    private final byte[][] directTouchRing = new byte[DIRECT_TOUCH_RING_CAP][DIRECT_TOUCH_PKT_SIZE];
+    private final boolean[] directTouchReliable = new boolean[DIRECT_TOUCH_RING_CAP];
+    private final int[] directTouchSlotPointerId = new int[DIRECT_TOUCH_RING_CAP];
+    private final byte[] directTouchSlotType = new byte[DIRECT_TOUCH_RING_CAP];
+    private int directTouchHead = 0;
+    private int directTouchTail = 0;
+    private int directTouchStateSeq = 0;
+    private final Object directTouchLock = new Object();
+    private volatile boolean directTouchRunning = false;
+    private Thread directTouchThread = null;
+
+    private void startDirectTouchUdpBridge(final String targetHost) {
+        if (targetHost == null || targetHost.isEmpty() || directTouchRunning) {
+            return;
+        }
+        directTouchRunning = true;
+        directTouchThread = new Thread("MuMu-Touch-UDP") {
+            @Override
+            public void run() {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+                java.net.DatagramSocket sock = null;
+                try {
+                    java.net.InetAddress addr = java.net.InetAddress.getByName(targetHost);
+                    sock = new java.net.DatagramSocket();
+                    try {
+                        // DSCP EF (0xB8) -> Wi-Fi WMM AC_VO highest priority queue
+                        sock.setTrafficClass(0xB8);
+                    } catch (Throwable ignored) {}
+                    byte[] sendBuf = new byte[DIRECT_TOUCH_PKT_SIZE * DIRECT_TOUCH_MAX_BATCH];
+                    java.net.DatagramPacket pkt = new java.net.DatagramPacket(sendBuf, DIRECT_TOUCH_PKT_SIZE, addr, DIRECT_TOUCH_UDP_PORT);
+                    while (directTouchRunning) {
+                        int batchBytes = 0;
+                        boolean sendTwice = false;
+                        synchronized (directTouchLock) {
+                            while (directTouchRunning && directTouchHead == directTouchTail) {
+                                try {
+                                    directTouchLock.wait(250);
+                                } catch (InterruptedException ie) {
+                                    break;
+                                }
+                            }
+                            if (!directTouchRunning || directTouchHead == directTouchTail) {
+                                continue;
+                            }
+                            sendTwice = directTouchReliable[directTouchHead];
+                            int count = 0;
+                            // Batch consecutive packets with identical reliability mode into one UDP datagram
+                            while (directTouchHead != directTouchTail
+                                    && count < DIRECT_TOUCH_MAX_BATCH
+                                    && directTouchReliable[directTouchHead] == sendTwice) {
+                                System.arraycopy(directTouchRing[directTouchHead], 0, sendBuf, batchBytes, DIRECT_TOUCH_PKT_SIZE);
+                                batchBytes += DIRECT_TOUCH_PKT_SIZE;
+                                directTouchHead = (directTouchHead + 1) & (DIRECT_TOUCH_RING_CAP - 1);
+                                count++;
+                            }
+                        }
+                        if (batchBytes > 0) {
+                            pkt.setLength(batchBytes);
+                            try {
+                                sock.send(pkt);
+                                if (sendTwice) {
+                                    sock.send(pkt);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (sock != null) {
+                        try { sock.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        };
+        directTouchThread.setDaemon(true);
+        directTouchThread.start();
+    }
+
+    private void stopDirectTouchUdpBridge() {
+        directTouchRunning = false;
+        synchronized (directTouchLock) {
+            directTouchLock.notifyAll();
+        }
+    }
+
+    private void enqueueDirectTouchUdp(byte eventType, int pointerId, float nx, float ny, float pressure) {
+        if (!directTouchRunning) {
+            return;
+        }
+        int xBits = Float.floatToRawIntBits(nx);
+        int yBits = Float.floatToRawIntBits(ny);
+        int pBits = Float.floatToRawIntBits(pressure);
+        boolean isStateChange = (eventType != MoonBridge.LI_TOUCH_EVENT_MOVE && eventType != MoonBridge.LI_TOUCH_EVENT_HOVER);
+
+        synchronized (directTouchLock) {
+            // Producer-side in-place MOVE coalescing: overwrite latest pending MOVE for same pointer
+            // without crossing any state-changing packet (DOWN/UP/CANCEL/CANCEL_ALL)
+            if (eventType == MoonBridge.LI_TOUCH_EVENT_MOVE && directTouchHead != directTouchTail) {
+                int mask = DIRECT_TOUCH_RING_CAP - 1;
+                int idx = (directTouchTail - 1) & mask;
+                while (true) {
+                    byte slotType = directTouchSlotType[idx];
+                    if (slotType == MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL) {
+                        break;
+                    }
+                    if (directTouchSlotPointerId[idx] == pointerId) {
+                        if (slotType == MoonBridge.LI_TOUCH_EVENT_MOVE) {
+                            byte[] b = directTouchRing[idx];
+                            b[8]  = (byte)(xBits >>> 24);
+                            b[9]  = (byte)(xBits >>> 16);
+                            b[10] = (byte)(xBits >>> 8);
+                            b[11] = (byte)(xBits);
+                            b[12] = (byte)(yBits >>> 24);
+                            b[13] = (byte)(yBits >>> 16);
+                            b[14] = (byte)(yBits >>> 8);
+                            b[15] = (byte)(yBits);
+                            b[16] = (byte)(pBits >>> 24);
+                            b[17] = (byte)(pBits >>> 16);
+                            b[18] = (byte)(pBits >>> 8);
+                            b[19] = (byte)(pBits);
+                            return;
+                        }
+                        // Hit a state change for this pointer; do not coalesce past it
+                        break;
+                    }
+                    if (idx == directTouchHead) {
+                        break;
+                    }
+                    idx = (idx - 1) & mask;
+                }
+            }
+
+            int nextTail = (directTouchTail + 1) & (DIRECT_TOUCH_RING_CAP - 1);
+            if (nextTail == directTouchHead) {
+                // Drop oldest if ring is full so state-changing DOWN/UP is never dropped
+                directTouchHead = (directTouchHead + 1) & (DIRECT_TOUCH_RING_CAP - 1);
+            }
+            byte seqByte = 0;
+            if (isStateChange) {
+                directTouchStateSeq = (directTouchStateSeq == 255) ? 1 : (directTouchStateSeq + 1);
+                seqByte = (byte) directTouchStateSeq;
+            }
+            byte[] b = directTouchRing[directTouchTail];
+            b[0] = 0x4D; // 'M'
+            b[1] = 0x54; // 'T'
+            b[2] = eventType;
+            b[3] = seqByte;
+            b[4] = (byte)(pointerId >>> 24);
+            b[5] = (byte)(pointerId >>> 16);
+            b[6] = (byte)(pointerId >>> 8);
+            b[7] = (byte)(pointerId);
+            b[8]  = (byte)(xBits >>> 24);
+            b[9]  = (byte)(xBits >>> 16);
+            b[10] = (byte)(xBits >>> 8);
+            b[11] = (byte)(xBits);
+            b[12] = (byte)(yBits >>> 24);
+            b[13] = (byte)(yBits >>> 16);
+            b[14] = (byte)(yBits >>> 8);
+            b[15] = (byte)(yBits);
+            b[16] = (byte)(pBits >>> 24);
+            b[17] = (byte)(pBits >>> 16);
+            b[18] = (byte)(pBits >>> 8);
+            b[19] = (byte)(pBits);
+            directTouchReliable[directTouchTail] = isStateChange;
+            directTouchSlotPointerId[directTouchTail] = pointerId;
+            directTouchSlotType[directTouchTail] = eventType;
+            directTouchTail = nextTail;
+            directTouchLock.notify();
+        }
+    }
     private long threeFingerDownTime = 0;
 
     private static final int REFERENCE_HORIZ_RES = 1280;
@@ -322,6 +499,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
 
         String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
+        startDirectTouchUdpBridge(host);
         int port = Game.this.getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
         int httpsPort = Game.this.getIntent().getIntExtra(EXTRA_HTTPS_PORT, 0); // 0 is treated as unknown
         int appId = Game.this.getIntent().getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
@@ -1046,6 +1224,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopDirectTouchUdpBridge();
 
         if (controllerHandler != null) {
             controllerHandler.destroy();
@@ -1833,14 +2012,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
-        fillStreamViewNormalizedContactArea(event, pointerIndex, touchContactScratch);
-        short rotation = hasOrientationMotionRange(event) ? getRotationDegrees(event, pointerIndex) : MoonBridge.LI_ROT_UNKNOWN;
-
-        return conn.sendTouchEvent(eventType, pointerId,
-                nx, ny,
-                pressure,
-                touchContactScratch[0], touchContactScratch[1],
-                rotation) != MoonBridge.LI_ERR_UNSUPPORTED;
+        // Route touch exclusively to MuMu Direct UDP bridge (never wakes or moves Windows cursor)
+        enqueueDirectTouchUdp(eventType, pointerId, nx, ny, pressure);
+        return true;
     }
 
     private boolean trySendTouchEvent(View view, MotionEvent event) {
@@ -1859,11 +2033,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return true;
         }
         else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-            // Cancel impacts all active pointers
+            // Cancel impacts all active pointers (exclusive MuMu Direct UDP bridge)
             java.util.Arrays.fill(lastTouchMoveValid, false);
-            return conn.sendTouchEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, 0,
-                    0, 0, 0, 0, 0,
-                    MoonBridge.LI_ROT_UNKNOWN) != MoonBridge.LI_ERR_UNSUPPORTED;
+            enqueueDirectTouchUdp(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, 0, 0f, 0f, 0f);
+            return true;
         }
         else {
             // Up, Down, and Hover events are specific to the action index
