@@ -38,8 +38,13 @@ jobs:
         run: |
           SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
+          # API 37 platform/build-tools are only published on the canary
+          # channel as android-37.0 / build-tools;37.0.0 (no plain
+          # "platforms;android-37" package exists).
+          "$SDKMANAGER" --install --channel=3 \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0"
           "$SDKMANAGER" --install \
-            "platforms;android-37" \
             "ndk;29.0.14206865" \
             "platform-tools"
 
